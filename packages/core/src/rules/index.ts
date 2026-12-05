@@ -1,4 +1,5 @@
 import type { Rule } from "../types"
+import { maskSource } from "./source"
 
 // Pass 1: assignment-style secrets (api_key = "...", password: "...")
 const SECRET_ASSIGNMENT = /(?:api[_-]?key|secret|token|password|passwd|pwd)\s*[=:]\s*["'`][A-Za-z0-9+/=_-]{16,}["'`]/i
@@ -53,6 +54,9 @@ export const unsafeEval: Rule = {
   docs: "https://github.com/Asyncinnovator/hallint",
 }
 
+const AUTH_NAMES = /\b(?:auth|authenticate|requireAuth|isAuthenticated|protect|verifyToken|ensureLoggedIn)\b/
+const PUBLIC_MARKER = /\/\/\s*(?:hallint-)?public\b|\/\*\s*(?:hallint-)?public\s*\*\//i
+
 export const missingAuthCheck: Rule = {
   id: "missing-auth-check",
   severity: "high",
@@ -64,12 +68,20 @@ export const missingAuthCheck: Rule = {
   match(source, _filePath, config) {
     const matches: { line: number; snippet?: string }[] = []
     const lines = source.split("\n")
-    const routePattern = /(?:app|router)\.(get|post|put|patch|delete)\s*\(\s*["'`]([^"'`]+)["'`]\s*(?:,\s*\w+)*\s*,\s*(?:async\s*)?\([^)]*\)\s*=>/
-    lines.forEach((line, i) => {
-      const routeMatch = routePattern.exec(line)
-      if (!routeMatch) return
+    const code = maskSource(source).split("\n")
+    const routePattern = /(app|router)\.(get|post|put|patch|delete)\s*\(\s*["'`]([^"'`]+)["'`]\s*(?:,\s*\w+)*\s*,\s*(?:async\s*)?\([^)]*\)\s*=>/
+    // Auth mounted with app.use() / router.use(), optionally under a path prefix
+    const mounted: { target: string; prefix: string }[] = []
 
-      const routePath = routeMatch[2]
+    lines.forEach((line, i) => {
+      const useMatch = /\b(app|router)\.use\s*\(\s*(?:["'`]([^"'`]*)["'`])?/.exec(line)
+      if (useMatch && /\.use\s*\(/.test(code[i]) && AUTH_NAMES.test(code[i]))
+        mounted.push({ target: useMatch[1], prefix: (useMatch[2] ?? "").replace(/\/$/, "") })
+
+      const routeMatch = routePattern.exec(line)
+      if (!routeMatch || !/(?:app|router)\./.test(code[i])) return
+
+      const [, target, , routePath] = routeMatch
 
       // Check config-level public routes allowlist
       if (config?.publicRoutes?.length) {
@@ -79,12 +91,19 @@ export const missingAuthCheck: Rule = {
         if (isAllowlisted) return
       }
 
-      const contextLines = lines.slice(Math.max(0, i - 3), i + 2)
-      const codeLines = contextLines.filter(l => !/^\s*(?:\/\/|#)/.test(l))
-      const hasAuth = /\b(?:auth|authenticate|requireAuth|isAuthenticated|protect|verifyToken|ensureLoggedIn)\b/.test(codeLines.join(" "))
-      const fullContext = contextLines.join(" ")
-      const isPublic = /\/\/\s*(?:hallint-)?public\b|\/\*\s*(?:hallint-)?public\s*\*\//i.test(fullContext)
-      if (!hasAuth && !isPublic) matches.push({ line: i + 1, snippet: line.trim() })
+      if (mounted.some(m => m.target === target &&
+        (m.prefix === "" || routePath === m.prefix || routePath.startsWith(m.prefix + "/")))) return
+
+      // Only this route's own code counts: its line, plus the first body line if a block opens
+      const ownCode = code[i].trimEnd().endsWith("{") ? `${code[i]} ${code[i + 1] ?? ""}` : code[i]
+      if (AUTH_NAMES.test(ownCode)) return
+
+      // Public markers: on the route line, or in the comments directly above it
+      let isPublic = PUBLIC_MARKER.test(line)
+      for (let j = i - 1; !isPublic && j >= 0 && code[j].trim() === ""; j--)
+        isPublic = PUBLIC_MARKER.test(lines[j])
+
+      if (!isPublic) matches.push({ line: i + 1, snippet: line.trim() })
     })
     return matches
   },
