@@ -1,5 +1,5 @@
 import type { Rule } from "../types"
-import { maskSource } from "./source"
+import { maskSource, matchingBrace, lineAt } from "./source"
 
 // Pass 1: assignment-style secrets (api_key = "...", password: "...")
 const SECRET_ASSIGNMENT = /(?:api[_-]?key|secret|token|password|passwd|pwd)\s*[=:]\s*["'`][A-Za-z0-9+/=_-]{16,}["'`]/i
@@ -204,6 +204,11 @@ export const jwtInLocalStorage: Rule = {
 }
 
 
+// `catch {`, `catch (e) {` — but not the `.catch(` promise method
+const CATCH_CLAUSE = /(?<![.\w$])catch\s*(?:\([^)]*\))?\s*\{/g
+// `.catch(() => {`, `.catch(e => {`, `.catch(function () {`
+const CATCH_HANDLER = /\.\s*catch\s*\(\s*(?:async\s*)?(?:function\b[^(]*\([^)]*\)|\([^)]*\)\s*(?::[^=]+)?=>|[\w$]+\s*=>)\s*\{/g
+
 export const swallowedError: Rule = {
   id: "swallowed-error",
   severity: "high",
@@ -213,47 +218,17 @@ export const swallowedError: Rule = {
   fix: "Log the error or rethrow it: catch (e) { logger.error(e); throw e }",
   docs: "https://github.com/Asyncinnovator/hallint",
   match(source) {
-    const matches: { line: number; snippet?: string }[] = []
     const lines = source.split("\n")
-    let i = 0
-    while (i < lines.length) {
-      if (/\bcatch\s*\(/.test(lines[i])) {
-        const catchLine = i + 1
-        const catchSnippet = lines[i].trim()
-
-        // Find the line containing the opening {
-        let j = i
-        while (j < lines.length && !lines[j].includes("{")) j++
-
-        // Collect body lines strictly after the { line
-        let braceDepth = 1
-        const bodyLines: string[] = []
-        let k = j + 1
-        while (k < lines.length) {
-          const stripped = stripStrings(lines[k])
-          braceDepth += (stripped.match(/\{/g) || []).length
-          braceDepth -= (stripped.match(/\}/g) || []).length
-          if (braceDepth <= 0) break
-          bodyLines.push(lines[k])
-          k++
-        }
-
-        const body = bodyLines.join("\n")
-        const codeOnly = body
-          .replace(/\/\/[^\n]*/g, "")
-          .replace(/\/\*[\s\S]*?\*\//g, "")
-          .replace(/\s/g, "")
-
-        if (codeOnly.length === 0) {
-          matches.push({ line: catchLine, snippet: catchSnippet })
-        }
-
-        i = k + 1
-        continue
-      }
-      i++
-    }
-    return matches
+    const code = maskSource(source)
+    // Comments are blanked in `code`, so comment-only bodies count as empty
+    return [...code.matchAll(CATCH_CLAUSE), ...code.matchAll(CATCH_HANDLER)]
+      .filter(m => {
+        const open = m.index! + m[0].length - 1
+        return code.slice(open + 1, matchingBrace(code, open)).trim() === ""
+      })
+      .map(m => lineAt(code, m.index!))
+      .sort((a, b) => a - b)
+      .map(line => ({ line, snippet: lines[line - 1].trim() }))
   },
 }
 
@@ -268,72 +243,31 @@ export const authMasking: Rule = {
   match(source) {
     const matches: { line: number; snippet?: string }[] = []
     const lines = source.split("\n")
-    const authPattern = /\b(?:verifyToken|verify|authenticate|checkAuth|validateToken|jwtVerify|jwt\.verify|requireAuth|isAuthenticated|checkPermission)\s*\(/
-    let i = 0
-    while (i < lines.length) {
-      if (/\btry\s*\{/.test(lines[i])) {
-        // Find opening { of try
-        let j = i
-        while (j < lines.length && !lines[j].includes("{")) j++
+    const code = maskSource(source)
+    const authCall = /\b(?:verifyToken|verify|authenticate|checkAuth|validateToken|jwtVerify|jwt\.verify|requireAuth|isAuthenticated|checkPermission)\s*\(/
 
-        // Collect try body — stop at first line that closes the try block
-        let braceDepth = 1
-        const tryLines: string[] = []
-        let k = j + 1
-        while (k < lines.length) {
-          const stripped = stripStrings(lines[k])
-          const closes = (stripped.match(/\}/g) || []).length
-          const opens = (stripped.match(/\{/g) || []).length
-          // If closes would drop depth to 0, this line ends the try — stop before adding it
-          if (closes > 0 && braceDepth - closes <= 0) break
-          braceDepth += opens - closes
-          tryLines.push(lines[k])
-          k++
-        }
+    for (const tryMatch of code.matchAll(/\btry\s*\{/g)) {
+      const tryOpen = tryMatch.index! + tryMatch[0].length - 1
+      const tryClose = matchingBrace(code, tryOpen)
+      if (!authCall.test(code.slice(tryOpen + 1, tryClose))) continue
 
-        const tryBody = tryLines.join("\n")
-        if (authPattern.test(tryBody)) {
-          // k is the closing line (} catch (e) { or just })
-          let catchLine = k
-          if (!/\bcatch\s*\(/.test(lines[catchLine])) {
-            catchLine++
-            while (catchLine < lines.length && /^\s*$/.test(lines[catchLine])) catchLine++
-          }
+      const clause = /^\s*catch\s*(?:\([^)]*\))?\s*\{/.exec(code.slice(tryClose + 1))
+      if (!clause) continue
+      const catchOpen = tryClose + clause[0].length
+      const body = code.slice(catchOpen + 1, matchingBrace(code, catchOpen))
 
-          if (catchLine < lines.length && /\bcatch\s*\(/.test(lines[catchLine])) {
-            const catchLineNo = catchLine + 1
-            const catchSnippet = lines[catchLine].trim()
+      const rejects =
+        /\bthrow\b|\breturn\s+false\b/.test(body) ||
+        /(?:res|response)\s*\.\s*(?:status|sendStatus)\s*\(\s*(?:401|403|500)\s*\)/.test(body) ||
+        /\bnext\s*\(\s*(?!(?:null|undefined)\b)(?=[^\s)"'`])/.test(body)  // next(err)
+      // Letting the request through is fail-open even if the error was logged
+      const failsOpen = /\bnext\s*\(\s*(?:null|undefined)?\s*\)|\breturn\s+true\b/.test(body)
+      const logs = /\b(?:console|logger)\.(?:error|warn)\s*\(/.test(body)
 
-            // Find opening { of catch block
-            let m = catchLine
-            while (m < lines.length && !lines[m].includes("{")) m++
-
-            // Collect catch body from line after {
-            let catchDepth = 1
-            const catchLines: string[] = []
-            let n = m + 1
-            while (n < lines.length) {
-              const stripped = stripStrings(lines[n])
-              catchDepth += (stripped.match(/\{/g) || []).length
-              catchDepth -= (stripped.match(/\}/g) || []).length
-              if (catchDepth <= 0) break
-              catchLines.push(lines[n])
-              n++
-            }
-
-            const catchBody = catchLines.join("\n")
-            const hasRethrow = /\bthrow\b/.test(catchBody)
-            const hasErrorResponse = /(?:res|response)\s*\.\s*(?:status\s*\(\s*(?:401|403|500)\s*\)|sendStatus\s*\(\s*(?:401|403|500)\s*\))/.test(catchBody)
-            const hasLogging = /\b(?:console\.(?:error|warn)|logger\.(?:error|warn))\s*\(/.test(catchBody)
-            if (!hasRethrow && !hasErrorResponse && !hasLogging) {
-              matches.push({ line: catchLineNo, snippet: catchSnippet })
-            }
-          }
-        }
-        i = k + 1
-        continue
+      if (!rejects && (failsOpen || !logs)) {
+        const line = lineAt(code, code.indexOf("catch", tryClose))
+        matches.push({ line, snippet: lines[line - 1].trim() })
       }
-      i++
     }
     return matches
   },
