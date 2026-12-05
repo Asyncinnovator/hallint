@@ -4,7 +4,7 @@ import { existsSync } from 'fs'
 import { resolve } from 'path'
 import { createJiti } from 'jiti'
 import { scan } from '@asyncinnovator/hallint'
-import type { ScanConfig, Finding, Severity } from '@asyncinnovator/hallint'
+import type { ScanConfig, Finding, Severity, LLMConfig } from '@asyncinnovator/hallint'
 
 const require = createRequire(__filename)
 const args = process.argv.slice(2)
@@ -23,6 +23,9 @@ if (args.includes("--help") || args.includes("-h") || args.length === 0) {
     --rules <set>        Rule set: recommended (default) | all
     --min-severity       Minimum: critical | high | medium | low | info
     --no-color           Disable colored output
+    --llm <provider>     Explain findings: openai | anthropic | ollama
+                         (sends flagged lines to that provider)
+    --llm-model <name>   Model to use with the provider
     --no-config          Do not load hallint.config.{ts,mjs,js,cjs}
     --help, -h           Show this help
     --version, -v        Show version
@@ -39,7 +42,9 @@ if (args.includes("--version") || args.includes("-v")) {
   process.exit(0)
 }
 const noColor = args.includes("--no-color")
-const VALUE_FLAGS = ["--rules", "--min-severity"]
+const VALUE_FLAGS = ["--rules", "--min-severity", "--llm", "--llm-model"]
+const PROVIDERS = ["openai", "anthropic", "ollama"]
+const KEY_VARS: Record<string, string> = { openai: "OPENAI_API_KEY", anthropic: "ANTHROPIC_API_KEY" }
 const opts: Record<string, string> = {}
 const files: string[] = []
 for (let i = 0; i < args.length; i++) {
@@ -48,6 +53,9 @@ for (let i = 0; i < args.length; i++) {
 }
 
 if (!files.length) { console.error("Error: no files specified."); process.exit(1) }
+if (opts["--llm"] !== undefined && !PROVIDERS.includes(opts["--llm"])) {
+  console.error(`Error: --llm must be one of: ${PROVIDERS.join(", ")}`); process.exit(2)
+}
 
 type FileConfig = Partial<Omit<ScanConfig, "files">>
 
@@ -61,6 +69,20 @@ async function loadConfig(): Promise<FileConfig> {
   return config as FileConfig
 }
 
+// API keys come from the environment unless the config file sets one
+function buildLLMConfig(file: FileConfig): LLMConfig | undefined {
+  const provider = (opts["--llm"] ?? file.llm?.provider) as LLMConfig["provider"] | undefined
+  if (!provider) return undefined
+  const base = file.llm?.provider === provider ? file.llm : undefined
+  const keyVar = KEY_VARS[provider]
+  const apiKey = base?.apiKey ?? (keyVar ? process.env[keyVar] : undefined)
+  if (keyVar && !apiKey) {
+    console.error(`Warning: ${keyVar} is not set — continuing without explanations.`)
+    return undefined
+  }
+  return { ...base, provider, apiKey, model: opts["--llm-model"] ?? base?.model }
+}
+
 // Flags win over the config file
 function buildConfig(file: FileConfig): ScanConfig {
   const flagRules = opts["--rules"] === undefined ? undefined : opts["--rules"] === "all" ? "all" : "recommended"
@@ -69,6 +91,7 @@ function buildConfig(file: FileConfig): ScanConfig {
     files,
     rules: flagRules ?? file.rules ?? "recommended",
     minSeverity: (opts["--min-severity"] as Severity | undefined) ?? file.minSeverity ?? "info",
+    llm: buildLLMConfig(file),
   }
 }
 
@@ -89,6 +112,7 @@ function fmt(f: Finding): string {
   const lines = [`  ${c.bold}${loc}${c.reset} ${sev} ${c.dim}[${f.ruleId}]${c.reset}`, `  ${f.message}`]
   if (f.snippet) lines.push(`  ${c.dim}> ${f.snippet}${c.reset}`)
   if (f.fix)     lines.push(`  ${c.cyan}fix: ${f.fix}${c.reset}`)
+  if (f.llmExplanation) lines.push(`  why: ${f.llmExplanation}`)
   return lines.join("\n")
 }
 
@@ -97,6 +121,8 @@ async function main() {
   try {
     const config = buildConfig(await loadConfig())
     const result = await scan(config)
+    if (config.llm && result.findings.length && !result.findings.some(f => f.llmExplanation))
+      console.error("Warning: no explanations returned — check the API key, model and connection.")
     if (!result.findings.length) {
       console.log(`${c.green}✓ No issues found${c.reset} in ${result.scannedFiles.length} file(s) (${result.durationMs}ms)\n`)
       process.exit(0)

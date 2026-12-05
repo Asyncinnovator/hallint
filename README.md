@@ -151,6 +151,8 @@ npx @asyncinnovator/hallint-cli ./src --no-color
 | `--rules` | Rule set: `recommended` or `all` | `recommended` |
 | `--min-severity` | Minimum severity: `critical` `high` `medium` `low` `info` | `info` |
 | `--no-color` | Disable colored output | off |
+| `--llm <provider>` | Explain findings with `openai`, `anthropic` or `ollama`. Reads `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`; sends flagged lines to the provider | off |
+| `--llm-model <name>` | Model to use with the provider | provider default |
 | `--no-config` | Skip loading `hallint.config.{ts,mjs,js,cjs}` | off |
 | `--help` | Show help | |
 | `--version` | Show version | |

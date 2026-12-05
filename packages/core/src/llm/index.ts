@@ -8,6 +8,13 @@ export interface LLMProvider {
   explain(finding: Finding): Promise<string>
 }
 
+const TIMEOUT_MS = 60_000
+
+// Don't send secrets to a third party: mask long token-like string literals
+function redact(snippet: string): string {
+  return snippet.replace(/(["'`])[A-Za-z0-9+/=_.-]{16,}\1/g, "$1[redacted]$1")
+}
+
 function buildPrompt(finding: Finding): string {
   return [
     `You are a security code reviewer. A static analysis tool flagged the following issue:`,
@@ -15,7 +22,7 @@ function buildPrompt(finding: Finding): string {
     `Rule: ${finding.ruleId}`,
     `Severity: ${finding.severity}`,
     `File: ${finding.filePath} (line ${finding.line})`,
-    `Code: ${finding.snippet ?? "(no snippet)"}`,
+    `Code: ${finding.snippet ? redact(finding.snippet) : "(no snippet)"}`,
     `Message: ${finding.message}`,
     ``,
     `In 2-4 sentences, explain why this is dangerous in plain English and what the developer should do to fix it. Be specific to the code snippet. Do not repeat the rule name or severity.`,
@@ -27,6 +34,7 @@ function createOpenAIProvider(config: LLMConfig): LLMProvider {
     async explain(finding: Finding): Promise<string> {
       const response = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
+        signal: AbortSignal.timeout(TIMEOUT_MS),
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${config.apiKey}`,
@@ -48,6 +56,7 @@ function createAnthropicProvider(config: LLMConfig): LLMProvider {
     async explain(finding: Finding): Promise<string> {
       const response = await fetch("https://api.anthropic.com/v1/messages", {
         method: "POST",
+        signal: AbortSignal.timeout(TIMEOUT_MS),
         headers: {
           "Content-Type": "application/json",
           "x-api-key": config.apiKey ?? "",
@@ -71,6 +80,7 @@ function createOllamaProvider(config: LLMConfig): LLMProvider {
     async explain(finding: Finding): Promise<string> {
       const response = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
+        signal: AbortSignal.timeout(TIMEOUT_MS),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: config.model ?? "llama3",
