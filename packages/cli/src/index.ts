@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import { createRequire } from 'module'
+import { existsSync } from 'fs'
+import { resolve } from 'path'
+import { createJiti } from 'jiti'
 import { scan } from '@asyncinnovator/hallint'
 import type { ScanConfig, Finding, Severity } from '@asyncinnovator/hallint'
 
@@ -20,6 +23,7 @@ if (args.includes("--help") || args.includes("-h") || args.length === 0) {
     --rules <set>        Rule set: recommended (default) | all
     --min-severity       Minimum: critical | high | medium | low | info
     --no-color           Disable colored output
+    --no-config          Do not load hallint.config.{ts,mjs,js,cjs}
     --help, -h           Show this help
     --version, -v        Show version
   `)
@@ -35,13 +39,38 @@ if (args.includes("--version") || args.includes("-v")) {
   process.exit(0)
 }
 const noColor = args.includes("--no-color")
-const rulesIdx = args.indexOf("--rules")
-const rules = rulesIdx !== -1 ? args[rulesIdx + 1] : "recommended"
-const minSevIdx = args.indexOf("--min-severity")
-const minSeverity = minSevIdx !== -1 ? (args[minSevIdx + 1] as Severity) : "info"
-const files = args.filter(a => !a.startsWith("--") && a !== rules && a !== minSeverity)
+const VALUE_FLAGS = ["--rules", "--min-severity"]
+const opts: Record<string, string> = {}
+const files: string[] = []
+for (let i = 0; i < args.length; i++) {
+  if (VALUE_FLAGS.includes(args[i])) opts[args[i]] = args[++i] ?? ""
+  else if (!args[i].startsWith("-")) files.push(args[i])
+}
 
 if (!files.length) { console.error("Error: no files specified."); process.exit(1) }
+
+type FileConfig = Partial<Omit<ScanConfig, "files">>
+
+// Loads the config from the current directory. This executes the file.
+async function loadConfig(): Promise<FileConfig> {
+  if (args.includes("--no-config")) return {}
+  const path = ["ts", "mjs", "js", "cjs"].map(ext => resolve(`hallint.config.${ext}`)).find(p => existsSync(p))
+  if (!path) return {}
+  const config = await createJiti(__filename).import(path, { default: true })
+  if (!config || typeof config !== "object") throw new Error(`${path} must export a config object`)
+  return config as FileConfig
+}
+
+// Flags win over the config file
+function buildConfig(file: FileConfig): ScanConfig {
+  const flagRules = opts["--rules"] === undefined ? undefined : opts["--rules"] === "all" ? "all" : "recommended"
+  return {
+    ...file,
+    files,
+    rules: flagRules ?? file.rules ?? "recommended",
+    minSeverity: (opts["--min-severity"] as Severity | undefined) ?? file.minSeverity ?? "info",
+  }
+}
 
 const c = {
   reset: noColor ? "" : "\x1b[0m", bold: noColor ? "" : "\x1b[1m", dim: noColor ? "" : "\x1b[2m",
@@ -64,9 +93,9 @@ function fmt(f: Finding): string {
 }
 
 async function main() {
-  const config: ScanConfig = { files, rules: rules === "all" ? "all" : "recommended", minSeverity }
   console.log(`\n${c.bold}hallint${c.reset} scanning ${files.join(", ")}...\n`)
   try {
+    const config = buildConfig(await loadConfig())
     const result = await scan(config)
     if (!result.findings.length) {
       console.log(`${c.green}✓ No issues found${c.reset} in ${result.scannedFiles.length} file(s) (${result.durationMs}ms)\n`)

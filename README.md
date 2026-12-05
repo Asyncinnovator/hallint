@@ -151,6 +151,7 @@ npx @asyncinnovator/hallint-cli ./src --no-color
 | `--rules` | Rule set: `recommended` or `all` | `recommended` |
 | `--min-severity` | Minimum severity: `critical` `high` `medium` `low` `info` | `info` |
 | `--no-color` | Disable colored output | off |
+| `--no-config` | Skip loading `hallint.config.{ts,mjs,js,cjs}` | off |
 | `--help` | Show help | |
 | `--version` | Show version | |
 
@@ -389,6 +390,8 @@ Unclosed `hallint-disable-block` suppresses to end of file.
 ---
 
 ## Public Route Allowlist
+
+> The CLI loads `hallint.config.{ts,mjs,js,cjs}` from the current directory, so `publicRoutes` and other settings apply there too. Command-line flags win over the file. The config is executed as code: pass `--no-config` when scanning code you don't trust.
 
 Declare intentionally public routes once in config — no per-route comments needed:
 
