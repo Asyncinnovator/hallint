@@ -1,17 +1,44 @@
 {
-  "name": "hallint",
+  "name": "@asyncinnovator/hallint",
   "version": "0.2.0",
-  "private": true,
-  "description": "Monorepo for hallint — detect security and quality issues in AI-generated code",
-  "workspaces": [
-    "packages/*"
-  ],
+  "description": "Detect security and quality issues in AI-generated code",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Asyncinnovator/hallint.git"
+  },
+  "keywords": ["ai", "static-analysis", "security", "linter", "copilot", "cursor", "code-quality", "hallint"],
+  "bin": {
+    "hallint": "dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": ["dist"],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "scripts": {
-    "build": "npm run build --workspaces",
+    "build": "tsup src/index.ts --format esm,cjs --dts --clean && tsup src/cli.ts --format cjs",
     "test": "vitest run",
     "test:watch": "vitest",
-    "lint": "eslint \"packages/*/src/**/*.ts\"",
+    "lint": "eslint \"src/**/*.ts\"",
     "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "glob": "^10.3.0",
+    "jiti": "^2.7.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
@@ -21,8 +48,5 @@
     "tsup": "^8.0.0",
     "typescript": "^5.9.3",
     "vitest": "^4.1.10"
-  },
-  "engines": {
-    "node": ">=18.0.0"
   }
 }

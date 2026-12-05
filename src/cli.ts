@@ -3,8 +3,8 @@ import { createRequire } from 'module'
 import { existsSync } from 'fs'
 import { resolve } from 'path'
 import { createJiti } from 'jiti'
-import { scan } from '@asyncinnovator/hallint'
-import type { ScanConfig, Finding, Severity, LLMConfig } from '@asyncinnovator/hallint'
+import { scan } from './index'
+import type { ScanConfig, Finding, Severity, LLMConfig } from './index'
 
 const require = createRequire(__filename)
 const args = process.argv.slice(2)
@@ -34,11 +34,8 @@ if (args.includes("--help") || args.includes("-h") || args.length === 0) {
 }
 
 if (args.includes("--version") || args.includes("-v")) {
-  const { version: cliVersion } = require("../package.json") as { version: string }
-  const corePkgPath = (require.resolve("@asyncinnovator/hallint") as string).replace(/dist.*$/, "package.json")
-  const { version: coreVersion } = require(corePkgPath) as { version: string }
-  console.log(`hallint-cli  v${cliVersion}`)
-  console.log(`hallint core v${coreVersion}`)
+  const { version } = require("../package.json") as { version: string }
+  console.log(`hallint v${version}`)
   process.exit(0)
 }
 const noColor = args.includes("--no-color")
