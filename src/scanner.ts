@@ -1,5 +1,5 @@
 import { readFileSync } from "fs"
-import { extname } from "path"
+import { extname, relative, sep } from "path"
 import type { Rule, Finding, ScanConfig, ScanResult, Language, Severity } from "./types"
 import { recommendedRules, allRules } from "./rules/index"
 
@@ -218,7 +218,16 @@ async function resolveFiles(input: string | string[], ignore: string[] = []): Pr
   try {
     const { glob } = await import('glob')
     const results: string[] = []
-    for (const pattern of patterns) results.push(...await glob(pattern, { ignore, absolute: true }))
+    for (const pattern of patterns) {
+      // Dependencies are skipped unless the pattern points into node_modules itself
+      const skipDeps = !pattern.includes('node_modules')
+      const found = await glob(pattern, {
+        ignore: skipDeps ? [...ignore, '**/node_modules/**'] : ignore,
+        absolute: true,
+      })
+      // The ignore glob does not reach paths outside the current directory
+      results.push(...found.filter(f => !skipDeps || !relative(process.cwd(), f).split(sep).includes('node_modules')))
+    }
     return [...new Set(results)]
   } catch {
     return patterns.filter(p => existsSync(p) && statSync(p).isFile()).map(p => realpathSync(p))

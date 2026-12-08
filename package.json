@@ -1,6 +1,6 @@
 {
   "name": "@asyncinnovator/hallint",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Detect security and quality issues in AI-generated code",
   "license": "MIT",
   "repository": {

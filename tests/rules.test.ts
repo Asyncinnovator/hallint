@@ -41,6 +41,11 @@ describe("http-not-https", () => {
 describe("async-no-catch", () => {
   it("flags async with no try/catch", () => expect(findingsFor("async-no-catch", fixture("async-no-catch", "bad")).length).toBeGreaterThan(0))
   it("does not flag async with try/catch", () => expect(findingsFor("async-no-catch", fixture("async-no-catch", "good"))).toHaveLength(0))
+  it("runs with rules all but not by default", () => {
+    const ids = (rules?: "all") => scanSource(fixture("async-no-catch", "bad"), "test.ts", { rules }).map(f => f.ruleId)
+    expect(ids()).not.toContain("async-no-catch")
+    expect(ids("all")).toContain("async-no-catch")
+  })
 })
 describe("missing-auth-check", () => {
   it("flags route with no auth", () => expect(findingsFor("missing-auth-check", fixture("missing-auth-check", "bad")).length).toBeGreaterThan(0))

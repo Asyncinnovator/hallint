@@ -110,15 +110,9 @@ src/routes/admin.ts
   Route handler may be missing authentication middleware
   > router.post('/admin/delete', async (req, res) => {
   fix: Add auth middleware: router.get('/route', authenticate, handler), or declare the path in publicRoutes config
-src/utils/sandbox.ts
-  src/utils/sandbox.ts:3 MEDIUM [async-no-catch]
-  async function has no error handling — unhandled rejections can crash the process
-  > const fetchUser = async (id) => {
-  fix: Wrap await calls in try/catch or add a .catch() handler.
-Summary: 4 issue(s) in 3 file(s) — 58ms
+Summary: 3 issue(s) in 3 file(s) — 58ms
   2 critical
   1 high
-  1 medium
 ```
 
 ---

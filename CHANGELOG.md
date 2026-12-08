@@ -8,6 +8,26 @@ Entries for v0.2.0 and earlier were published as two packages (`@asyncinnovator/
 
 ---
 
+## [0.3.2] — 2026-12-08
+
+`@asyncinnovator/hallint v0.3.2`
+
+### Fixes
+
+- **async-no-catch:** no longer part of the `recommended` rule set. Run `--rules all` to include it.
+- **xss-innerHTML:** static strings are no longer flagged, and `innerHTML +=` now is.
+- **jwt-in-localstorage:** now catches `localStorage.token = x`, `localStorage['token'] = x` and `setItem(TOKEN_KEY, x)`.
+- **missing-auth-check:** now checks named handlers, `function` handlers, routes with call-style middleware, and multi-line route or `router.use(...)` calls. `authMiddleware`, `requireAdmin`, `isAdmin` and `requireRole` count as auth.
+- **auth-masking:** now catches fail-open `.catch()` fallbacks, and a bare auth check whose error is only logged before the code carries on.
+- **Scanning:** `node_modules` is skipped by default.
+
+### Known Limitations
+
+- Auth applied in another file is not seen, so those routes are still flagged.
+- `.route()` chains, and routers named other than `app` or `router`, are not checked.
+
+---
+
 ## [0.3.1] — 2026-12-06
 
 `@asyncinnovator/hallint v0.3.1`

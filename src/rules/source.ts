@@ -85,6 +85,27 @@ export function matchingBrace(masked: string, open: number): number {
   return masked.length
 }
 
+/** Top-level arguments of the call whose "(" is at `open`, as [start, end) ranges. */
+export function callArgs(masked: string, open: number): [number, number][] {
+  const args: [number, number][] = []
+  let depth = 0
+  let start = open + 1
+  for (let i = open; i < masked.length; i++) {
+    const c = masked[i]
+    if (c === "(" || c === "[" || c === "{") depth++
+    else if (c === ")" || c === "]" || c === "}") {
+      if (--depth === 0) {
+        if (masked.slice(start, i).trim()) args.push([start, i])
+        return args
+      }
+    } else if (c === "," && depth === 1) {
+      args.push([start, i])
+      start = i + 1
+    }
+  }
+  return []
+}
+
 export function lineAt(source: string, index: number): number {
   return source.slice(0, index).split("\n").length
 }

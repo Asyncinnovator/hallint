@@ -1,5 +1,5 @@
 import type { Rule } from "../types"
-import { maskSource, matchingBrace, lineAt } from "./source"
+import { maskSource, matchingBrace, callArgs, lineAt } from "./source"
 
 // Pass 1: assignment-style secrets (api_key = "...", password: "...")
 const SECRET_ASSIGNMENT = /(?:api[_-]?key|secret|token|password|passwd|pwd)\s*[=:]\s*["'`][A-Za-z0-9+/=_-]{16,}["'`]/i
@@ -54,7 +54,7 @@ export const unsafeEval: Rule = {
   docs: "https://github.com/Asyncinnovator/hallint",
 }
 
-const AUTH_NAMES = /\b(?:auth|authenticate|requireAuth|isAuthenticated|protect|verifyToken|ensureLoggedIn)\b/
+const AUTH_NAMES = /\b(?:auth|authenticate|requireAuth|isAuthenticated|protect|verifyToken|ensureLoggedIn|authMiddleware|requireAdmin|isAdmin|requireRole)\b/
 const PUBLIC_MARKER = /\/\/\s*(?:hallint-)?public\b|\/\*\s*(?:hallint-)?public\s*\*\//i
 
 export const missingAuthCheck: Rule = {
@@ -68,56 +68,94 @@ export const missingAuthCheck: Rule = {
   match(source, _filePath, config) {
     const matches: { line: number; snippet?: string }[] = []
     const lines = source.split("\n")
-    const code = maskSource(source).split("\n")
-    const routePattern = /(app|router)\.(get|post|put|patch|delete)\s*\(\s*["'`]([^"'`]+)["'`]\s*(?:,\s*\w+)*\s*,\s*(?:async\s*)?\([^)]*\)\s*=>/
+    const masked = maskSource(source)
+    const code = masked.split("\n")
     // Auth mounted with app.use() / router.use(), optionally under a path prefix
-    const mounted: { target: string; prefix: string }[] = []
+    const mounted: { index: number; target: string; prefix: string }[] = []
 
-    lines.forEach((line, i) => {
-      const useMatch = /\b(app|router)\.use\s*\(\s*(?:["'`]([^"'`]*)["'`])?/.exec(line)
-      if (useMatch && /\.use\s*\(/.test(code[i]) && AUTH_NAMES.test(code[i]))
-        mounted.push({ target: useMatch[1], prefix: (useMatch[2] ?? "").replace(/\/$/, "") })
+    for (const m of masked.matchAll(/\b(app|router)\.use\s*\(/g)) {
+      const args = callArgs(masked, m.index! + m[0].length - 1)
+      if (!args.some(([from, to]) => AUTH_NAMES.test(masked.slice(from, to)))) continue
+      const prefix = /^\s*["'`]([^"'`]*)["'`]/.exec(source.slice(...args[0]))?.[1] ?? ""
+      mounted.push({ index: m.index!, target: m[1], prefix: prefix.replace(/\/$/, "") })
+    }
 
-      const routeMatch = routePattern.exec(line)
-      if (!routeMatch || !/(?:app|router)\./.test(code[i])) return
+    for (const route of masked.matchAll(/\b(app|router)\.(?:get|post|put|patch|delete)\s*\(/g)) {
+      const args = callArgs(masked, route.index! + route[0].length - 1)
+      if (args.length < 2) continue
+      const routePath = /^\s*["'`]([^"'`]+)["'`]\s*$/.exec(source.slice(...args[0]))?.[1]
+      if (!routePath) continue
 
-      const [, target, , routePath] = routeMatch
+      // The last argument is the handler: inline, or a reference such as controller.remove
+      const handler = masked.slice(...args[args.length - 1]).trim()
+      const inline = /^(?:async\b\s*)?(?:function\b|\(|[\w$]+\s*=>)/.test(handler)
+      const named = /^[A-Za-z_$][\w$.]*(?:\([\s\S]*\))?$/.test(handler) && routePath.startsWith("/")
+      if (!inline && !named) continue
+
+      const target = route[1]
+      const i = lineAt(masked, route.index!) - 1
+      const line = lines[i]
 
       // Check config-level public routes allowlist
       if (config?.publicRoutes?.length) {
         const isAllowlisted = config.publicRoutes.some(entry =>
           typeof entry === "string" ? entry === routePath : entry.test(routePath)
         )
-        if (isAllowlisted) return
+        if (isAllowlisted) continue
       }
 
-      if (mounted.some(m => m.target === target &&
-        (m.prefix === "" || routePath === m.prefix || routePath.startsWith(m.prefix + "/")))) return
+      if (mounted.some(m => m.index < route.index! && m.target === target &&
+        (m.prefix === "" || routePath === m.prefix || routePath.startsWith(m.prefix + "/")))) continue
 
-      // Only this route's own code counts: its line, plus the first body line if a block opens
-      const ownCode = code[i].trimEnd().endsWith("{") ? `${code[i]} ${code[i + 1] ?? ""}` : code[i]
-      if (AUTH_NAMES.test(ownCode)) return
+      // Middleware arguments between the path and the handler
+      if (args.slice(1, -1).some(([from, to]) => AUTH_NAMES.test(masked.slice(from, to)))) continue
 
-      // Public markers: on the route line, or in the comments directly above it
-      let isPublic = PUBLIC_MARKER.test(line)
+      // Only this route's own code counts: its header, plus the first body line if a block opens
+      const [handlerStart, handlerEnd] = args[args.length - 1]
+      const first = handlerStart + source.slice(handlerStart, handlerEnd).search(/\S/)
+      const last = lineAt(masked, handlerEnd) - 1
+      let open = lineAt(masked, first) - 1
+      while (open < last && !code[open].trimEnd().endsWith("{")) open++
+      const ownCode = code.slice(i, code[open].trimEnd().endsWith("{") ? open + 2 : open + 1).join(" ")
+      if (AUTH_NAMES.test(ownCode)) continue
+
+      // Public markers: in the route header, or in the comments directly above it
+      let isPublic = lines.slice(i, open + 1).some(l => PUBLIC_MARKER.test(l))
       for (let j = i - 1; !isPublic && j >= 0 && code[j].trim() === ""; j--)
         isPublic = PUBLIC_MARKER.test(lines[j])
 
       if (!isPublic) matches.push({ line: i + 1, snippet: line.trim() })
-    })
+    }
     return matches
   },
 }
+
+// `=` or `+=`, not `==`
+const INNER_HTML = /\.innerHTML\s*\+?=(?!=)/g
+// The whole right-hand side is one literal with no ${} interpolation
+const STATIC_VALUE = /^\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\$]|\\.|[$](?!\{))*`)\s*(?=$|[;,)}]|\/[/*])/
 
 export const xssInnerHTML: Rule = {
   id: "xss-innerHTML",
   severity: "high",
   languages: ["js", "ts", "jsx", "tsx"],
   layer: "regex",
-  pattern: /\.innerHTML\s*=\s*(?!["'`])/,
   message: "Unsanitized string assigned to innerHTML — potential XSS",
   fix: "Use textContent for plain text, or sanitize with DOMPurify first.",
   docs: "https://github.com/Asyncinnovator/hallint",
+  match(source) {
+    const lines = source.split("\n")
+    return lines.flatMap((line, i) => {
+      const unsafe = [...line.matchAll(INNER_HTML)].some(m => {
+        const value = line.slice(m.index! + m[0].length)
+        const literal = STATIC_VALUE.exec(value)
+        if (!literal) return true
+        // A literal that ends the line may still be continued with + on the next one
+        return literal[0] === value && /^\s*[+.]/.test(lines[i + 1] ?? "")
+      })
+      return unsafe ? [{ line: i + 1, snippet: line.trim() }] : []
+    })
+  },
 }
 
 export const permissiveCors: Rule = {
@@ -197,7 +235,8 @@ export const jwtInLocalStorage: Rule = {
   severity: "high",
   languages: ["js", "ts", "jsx", "tsx"],
   layer: "regex",
-  pattern: /localStorage\s*\.\s*setItem\s*\(\s*["'`][^"'`]*(?:token|jwt|auth|session|access)[^"'`]*["'`]/i,
+  // setItem with a literal or named key, localStorage.token = x, localStorage["token"] = x
+  pattern: /localStorage\s*(?:\.\s*setItem\s*\(\s*(?:["'`][^"'`]*(?:token|jwt|auth|session|access)|[\w$.]*(?:token|jwt|auth(?!or)|session|access(?!ib))[\w$]*\s*,)|\.\s*[\w$]*(?:token|jwt|auth(?!or)|session|access(?!ib))[\w$]*\s*=(?!=)|\[\s*["'`][^"'`]*(?:token|jwt|auth(?!or)|session|access(?!ib))[^"'`]*["'`]\s*\]\s*=(?!=))/i,
   message: "JWT or auth token stored in localStorage — vulnerable to XSS token theft",
   fix: "Use httpOnly cookies instead: store tokens server-side and set them via Set-Cookie header with httpOnly and Secure flags.",
   docs: "https://github.com/Asyncinnovator/hallint",
@@ -232,6 +271,66 @@ export const swallowedError: Rule = {
   },
 }
 
+const AUTH_CALL = /\b(?:verifyToken|verify|authenticate|checkAuth|validateToken|jwtVerify|jwt\.verify|requireAuth|isAuthenticated|checkPermission)\s*\(/
+
+const REJECTS = [
+  /\bthrow\b|\breturn\s+false\b/,
+  /(?:res|response)\s*\.\s*(?:status|sendStatus)\s*\(\s*(?:401|403|500)\s*\)/,
+  /\bnext\s*\(\s*(?!(?:null|undefined)\b)(?=[^\s)"'`])/,  // next(err)
+]
+const rejectsRequest = (body: string) => REJECTS.some(r => r.test(body))
+// Letting the request through is fail-open even if the error was logged
+const FAILS_OPEN = /\bnext\s*\(\s*(?:null|undefined)?\s*\)|\breturn\s+true\b/
+const LOG_CALL = /\b(?:console|logger)\.(?:error|warn)\s*\(/
+
+// The try block is nothing but the check, and the catch does nothing but log
+function logsAndContinues(tryBody: string, catchBody: string, after: string): boolean {
+  const call = /^\s*(?:await\s+)?[\w$.]*\(/.exec(tryBody)
+  if (!call || !AUTH_CALL.test(call[0])) return false
+  const args = callArgs(tryBody, call[0].length - 1)
+  const end = args.length ? args[args.length - 1][1] + 1 : call[0].length + 1
+  const onlyCheck = /^\s*;?\s*$/.test(tryBody.slice(end))
+  const onlyLogs = /^(?:\s*(?:console|logger)\.\w+\s*\([^()]*\)\s*;?)+\s*$/.test(catchBody)
+  return onlyCheck && onlyLogs && !/^\s*(?:$|\}|finally\b)/.test(after)
+}
+
+// A fallback value that still says no, such as { ok: false } or { error }
+const DENIAL = /\b(?:error|err)\b\s*[:,}]|\b(?:ok|success|valid|authenticated)\s*:\s*false\b/
+
+// verifyToken(t).catch(() => ({ admin: true })) — indexes of the failing-open handlers
+function openPromiseFallbacks(code: string): number[] {
+  const found: number[] = []
+  for (const m of code.matchAll(new RegExp(AUTH_CALL, "g"))) {
+    let open = m.index! + m[0].length - 1
+    // Walk the chain: auth(...).then(...).catch(...)
+    for (;;) {
+      let depth = 0
+      let i = open
+      for (; i < code.length; i++) {
+        if (code[i] === "(") depth++
+        else if (code[i] === ")" && --depth === 0) break
+      }
+      const next = /^\s*\.\s*(then|catch|finally)\s*\(/.exec(code.slice(i + 1))
+      if (!next) break
+      open = i + next[0].length
+      if (next[1] !== "catch") continue
+
+      const args = callArgs(code, open)
+      if (!args.length) break
+      const handler = code.slice(...args[0]).trim()
+      const arrow = /^(?:async\s*)?(?:\([^)]*\)(?:\s*:[^=]+)?|[\w$]+)\s*=>\s*([\s\S]*)$/.exec(handler)
+      const body = arrow ? arrow[1] : /^(?:async\s*)?function\b[^{]*(\{[\s\S]*)$/.exec(handler)?.[1]
+      if (body === undefined || rejectsRequest(body) || DENIAL.test(body)) break
+      const failsOpen = body.startsWith("{")
+        ? FAILS_OPEN.test(body) || /\breturn\s+\{/.test(body) || /^\{\s*\}$/.test(body)
+        : /^(?:\(\s*\{|true\b|next\s*\(\s*(?:null|undefined)?\s*\))/.test(body)
+      if (failsOpen) found.push(i + 1 + next[0].indexOf("catch"))
+      break
+    }
+  }
+  return found
+}
+
 export const authMasking: Rule = {
   id: "auth-masking",
   severity: "critical",
@@ -244,30 +343,29 @@ export const authMasking: Rule = {
     const matches: { line: number; snippet?: string }[] = []
     const lines = source.split("\n")
     const code = maskSource(source)
-    const authCall = /\b(?:verifyToken|verify|authenticate|checkAuth|validateToken|jwtVerify|jwt\.verify|requireAuth|isAuthenticated|checkPermission)\s*\(/
-
     for (const tryMatch of code.matchAll(/\btry\s*\{/g)) {
       const tryOpen = tryMatch.index! + tryMatch[0].length - 1
       const tryClose = matchingBrace(code, tryOpen)
-      if (!authCall.test(code.slice(tryOpen + 1, tryClose))) continue
+      const tryBody = code.slice(tryOpen + 1, tryClose)
+      if (!AUTH_CALL.test(tryBody)) continue
 
       const clause = /^\s*catch\s*(?:\([^)]*\))?\s*\{/.exec(code.slice(tryClose + 1))
       if (!clause) continue
       const catchOpen = tryClose + clause[0].length
-      const body = code.slice(catchOpen + 1, matchingBrace(code, catchOpen))
+      const catchClose = matchingBrace(code, catchOpen)
+      const body = code.slice(catchOpen + 1, catchClose)
 
-      const rejects =
-        /\bthrow\b|\breturn\s+false\b/.test(body) ||
-        /(?:res|response)\s*\.\s*(?:status|sendStatus)\s*\(\s*(?:401|403|500)\s*\)/.test(body) ||
-        /\bnext\s*\(\s*(?!(?:null|undefined)\b)(?=[^\s)"'`])/.test(body)  // next(err)
-      // Letting the request through is fail-open even if the error was logged
-      const failsOpen = /\bnext\s*\(\s*(?:null|undefined)?\s*\)|\breturn\s+true\b/.test(body)
-      const logs = /\b(?:console|logger)\.(?:error|warn)\s*\(/.test(body)
+      const failsOpen = FAILS_OPEN.test(body) || !LOG_CALL.test(body) ||
+        logsAndContinues(tryBody, body, code.slice(catchClose + 1))
 
-      if (!rejects && (failsOpen || !logs)) {
+      if (!rejectsRequest(body) && failsOpen) {
         const line = lineAt(code, code.indexOf("catch", tryClose))
         matches.push({ line, snippet: lines[line - 1].trim() })
       }
+    }
+    for (const index of openPromiseFallbacks(code)) {
+      const line = lineAt(code, index)
+      matches.push({ line, snippet: lines[line - 1].trim() })
     }
     return matches
   },
@@ -279,4 +377,5 @@ export const allRules: Rule[] = [
   jwtInLocalStorage, swallowedError, authMasking,
 ]
 
-export const recommendedRules: Rule[] = allRules
+// async-no-catch is noisy on valid code, so it only runs with --rules all
+export const recommendedRules: Rule[] = allRules.filter(r => r !== asyncNoCatch)
