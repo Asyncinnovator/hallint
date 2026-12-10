@@ -54,8 +54,86 @@ export const unsafeEval: Rule = {
   docs: "https://github.com/Asyncinnovator/hallint",
 }
 
-const AUTH_NAMES = /\b(?:auth|authenticate|requireAuth|isAuthenticated|protect|verifyToken|ensureLoggedIn|authMiddleware|requireAdmin|isAdmin|requireRole)\b/
+export const AUTH_NAMES = /\b(?:auth|authenticate|requireAuth|isAuthenticated|protect|verifyToken|ensureLoggedIn|authMiddleware|requireAdmin|isAdmin|requireRole)\b/
 const PUBLIC_MARKER = /\/\/\s*(?:hallint-)?public\b|\/\*\s*(?:hallint-)?public\s*\*\//i
+
+// const api = express(), const users = express.Router(), const r = new Router(),
+// const app = fastify(), const app = new Hono()
+export const ROUTER_DECLARATION = /\b(?:const|let|var)\s+([\w$]+)(?:\s*:[^=;]+)?\s*=\s*(?:new\s+)?(?:express(?:\s*\.\s*Router)?|Router|createRouter|KoaRouter|Fastify|fastify|Hono)\s*\(/g
+
+// Regex source matching app, router, names like userRouter, variables created above,
+// and any names the user listed in config.routers
+export function routerTargets(masked: string, extra: string[] = []): string {
+  const names = [
+    ...[...masked.matchAll(ROUTER_DECLARATION)].map(m => m[1]),
+    ...extra.filter(name => /^[\w$]+$/.test(name)),
+  ]
+  return ["app", "router", "[\\w$]*Router", ...names.map(name => name.replace(/\$/g, "\\$"))].join("|")
+}
+
+// "/api/" and the Hono-style "/api/*" both mean everything under /api
+export const normalizePrefix = (prefix: string) => prefix.replace(/\/?\*$/, "").replace(/\/$/, "")
+
+// app.all('*', ...) is usually a 404 page and app.all(path, (req, res, next) => ...) is middleware
+const CATCH_ALL = /^\/?(?:\*|\(\.\*\)|\{\*\w*\})$/
+function takesNext(handler: string): boolean {
+  const params = /^(?:async\s*)?(?:function\b[^(]*)?\(([^)]*)\)/.exec(handler)?.[1] ?? ""
+  return /\bnext\b/.test(params) || params.split(",").filter(p => p.trim()).length >= 3
+}
+
+// Fastify hooks that run before the handler, like app.use() in Express
+const AUTH_HOOKS = /^(?:onRequest|preParsing|preValidation|preHandler)$/
+
+interface RouteCall {
+  index: number                  // where the method call starts
+  statement: number              // where the statement starts (differs for .route() chains)
+  target: string
+  path: string
+  method: string                 // get, post, ..., all
+  args: [number, number][]       // middleware, then the handler
+  shared: [number, number][]     // auth from .all() earlier in a .route() chain
+}
+
+const literalPath = (source: string, [from, to]: [number, number]) =>
+  /^\s*["'`]([^"'`]+)["'`]\s*$/.exec(source.slice(from, to))?.[1]
+
+// Every router.get(path, ...) and router.route(path).get(...) on a known router
+export function routeCalls(source: string, masked: string, targets: string): RouteCall[] {
+  const calls: RouteCall[] = []
+  const pattern = new RegExp(`(?<![\\w$])(${targets})\\s*\\.\\s*(get|post|put|patch|delete|all|route)\\s*\\(`, "g")
+
+  for (const m of masked.matchAll(pattern)) {
+    const [text, target, method] = m
+    const args = callArgs(masked, m.index! + text.length - 1)
+    if (!args.length) continue
+    const path = literalPath(source, args[0])
+    if (!path) continue
+
+    if (method !== "route") {
+      if (args.length > 1)
+        calls.push({ index: m.index!, statement: m.index!, target, path, method, args: args.slice(1), shared: [] })
+      continue
+    }
+
+    // Walk .route(path).all(...).get(...).delete(...)
+    let end = args[args.length - 1][1]
+    const shared: [number, number][] = []
+    for (;;) {
+      const next = /^[\s,]*\)\s*\.\s*(all|get|post|put|patch|delete)\s*\(/.exec(masked.slice(end))
+      if (!next) break
+      const open = end + next[0].length - 1
+      const methodArgs = callArgs(masked, open)
+      if (!methodArgs.length) break
+      if (next[1] === "all") shared.push(...methodArgs)
+      else calls.push({
+        index: end + next[0].indexOf("."), statement: m.index!, target, path, method: next[1],
+        args: methodArgs, shared: [...shared],
+      })
+      end = methodArgs[methodArgs.length - 1][1]
+    }
+  }
+  return calls
+}
 
 export const missingAuthCheck: Rule = {
   id: "missing-auth-check",
@@ -65,36 +143,44 @@ export const missingAuthCheck: Rule = {
   message: "Route handler may be missing authentication middleware",
   fix: "Add auth middleware: router.get('/route', authenticate, handler), or declare the path in publicRoutes config",
   docs: "https://github.com/Asyncinnovator/hallint",
-  match(source, _filePath, config) {
+  match(source, filePath, config, project) {
     const matches: { line: number; snippet?: string }[] = []
     const lines = source.split("\n")
     const masked = maskSource(source)
     const code = masked.split("\n")
-    // Auth mounted with app.use() / router.use(), optionally under a path prefix
-    const mounted: { index: number; target: string; prefix: string }[] = []
+    const targets = routerTargets(masked, config?.routers)
+    const hasAuth = (ranges: [number, number][]) =>
+      ranges.some(([from, to]) => AUTH_NAMES.test(masked.slice(from, to)))
 
-    for (const m of masked.matchAll(/\b(app|router)\.use\s*\(/g)) {
+    // Auth mounted with .use(), optionally under a path prefix
+    const mounted: { index: number; target: string; prefix: string }[] = []
+    for (const m of masked.matchAll(new RegExp(`(?<![\\w$])(${targets})\\s*\\.\\s*use\\s*\\(`, "g"))) {
       const args = callArgs(masked, m.index! + m[0].length - 1)
-      if (!args.some(([from, to]) => AUTH_NAMES.test(masked.slice(from, to)))) continue
-      const prefix = /^\s*["'`]([^"'`]*)["'`]/.exec(source.slice(...args[0]))?.[1] ?? ""
-      mounted.push({ index: m.index!, target: m[1], prefix: prefix.replace(/\/$/, "") })
+      if (!hasAuth(args)) continue
+      mounted.push({ index: m.index!, target: m[1], prefix: normalizePrefix(literalPath(source, args[0]) ?? "") })
+    }
+    // Fastify: fastify.addHook('onRequest', authenticate)
+    for (const m of masked.matchAll(new RegExp(`(?<![\\w$])(${targets})\\s*\\.\\s*addHook\\s*\\(`, "g"))) {
+      const args = callArgs(masked, m.index! + m[0].length - 1)
+      const hook = args.length > 1 ? /^\s*["'`](\w+)["'`]\s*$/.exec(source.slice(...args[0]))?.[1] : undefined
+      if (hook && AUTH_HOOKS.test(hook) && hasAuth(args.slice(1))) mounted.push({ index: m.index!, target: m[1], prefix: "" })
     }
 
-    for (const route of masked.matchAll(/\b(app|router)\.(?:get|post|put|patch|delete)\s*\(/g)) {
-      const args = callArgs(masked, route.index! + route[0].length - 1)
-      if (args.length < 2) continue
-      const routePath = /^\s*["'`]([^"'`]+)["'`]\s*$/.exec(source.slice(...args[0]))?.[1]
-      if (!routePath) continue
+    // Public markers: in the comments directly above a line
+    const markedAbove = (i: number) => {
+      for (let j = i - 1; j >= 0 && code[j].trim() === ""; j--)
+        if (PUBLIC_MARKER.test(lines[j])) return true
+      return false
+    }
 
+    for (const { index, statement, target, path: routePath, method, args, shared } of routeCalls(source, masked, targets)) {
       // The last argument is the handler: inline, or a reference such as controller.remove
-      const handler = masked.slice(...args[args.length - 1]).trim()
+      const [handlerStart, handlerEnd] = args[args.length - 1]
+      const handler = masked.slice(handlerStart, handlerEnd).trim()
       const inline = /^(?:async\b\s*)?(?:function\b|\(|[\w$]+\s*=>)/.test(handler)
       const named = /^[A-Za-z_$][\w$.]*(?:\([\s\S]*\))?$/.test(handler) && routePath.startsWith("/")
       if (!inline && !named) continue
-
-      const target = route[1]
-      const i = lineAt(masked, route.index!) - 1
-      const line = lines[i]
+      if (method === "all" && (CATCH_ALL.test(routePath) || takesNext(handler))) continue
 
       // Check config-level public routes allowlist
       if (config?.publicRoutes?.length) {
@@ -104,27 +190,30 @@ export const missingAuthCheck: Rule = {
         if (isAllowlisted) continue
       }
 
-      if (mounted.some(m => m.index < route.index! && m.target === target &&
+      if (mounted.some(m => m.index < index && m.target === target &&
         (m.prefix === "" || routePath === m.prefix || routePath.startsWith(m.prefix + "/")))) continue
 
-      // Middleware arguments between the path and the handler
-      if (args.slice(1, -1).some(([from, to]) => AUTH_NAMES.test(masked.slice(from, to)))) continue
+      // The router is mounted behind auth in another file, on every mount we can see
+      if (project?.isProtected(filePath, target)) continue
+
+      // Middleware before the handler, including .all() on a .route() chain
+      if (hasAuth(shared) || hasAuth(args.slice(0, -1))) continue
 
       // Only this route's own code counts: its header, plus the first body line if a block opens
-      const [handlerStart, handlerEnd] = args[args.length - 1]
+      const i = lineAt(masked, index) - 1
       const first = handlerStart + source.slice(handlerStart, handlerEnd).search(/\S/)
       const last = lineAt(masked, handlerEnd) - 1
       let open = lineAt(masked, first) - 1
       while (open < last && !code[open].trimEnd().endsWith("{")) open++
-      const ownCode = code.slice(i, code[open].trimEnd().endsWith("{") ? open + 2 : open + 1).join(" ")
+      const ownCode = code[open].trimEnd().endsWith("{")
+        ? masked.slice(index, code.slice(0, open + 2).join("\n").length)
+        : masked.slice(index, handlerEnd)
       if (AUTH_NAMES.test(ownCode)) continue
 
-      // Public markers: in the route header, or in the comments directly above it
-      let isPublic = lines.slice(i, open + 1).some(l => PUBLIC_MARKER.test(l))
-      for (let j = i - 1; !isPublic && j >= 0 && code[j].trim() === ""; j--)
-        isPublic = PUBLIC_MARKER.test(lines[j])
+      const isPublic = lines.slice(i, open + 1).some(l => PUBLIC_MARKER.test(l)) ||
+        markedAbove(i) || markedAbove(lineAt(masked, statement) - 1)
 
-      if (!isPublic) matches.push({ line: i + 1, snippet: line.trim() })
+      if (!isPublic) matches.push({ line: i + 1, snippet: lines[i].trim() })
     }
     return matches
   },

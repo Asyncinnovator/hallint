@@ -423,6 +423,49 @@ All three marker styles are supported. The marker can appear on the line above t
 
 ---
 
+## What Counts as a Route
+
+`missing-auth-check` looks for these:
+
+| Checked | Examples |
+|---|---|
+| Express, Koa and Hono style calls | `app.get('/x', handler)`, `userRouter.post(...)`, `router.route('/x').delete(...)` |
+| `app.all()` that answers a path | `app.all('/x', handler)`. Catch-all `*` routes and middleware that takes `next` are skipped |
+| Variables made with `express()`, `Router()`, `Fastify()` or `new Hono()` | `const server = Fastify()` |
+| Fastify auth hooks | `fastify.addHook('onRequest', authenticate)` |
+
+If a router has a name hallint cannot recognise, such as one imported from another file, list it:
+
+```ts
+// hallint.config.ts
+export default { routers: ['api', 'server'] }
+```
+
+Some code is not checked yet: NestJS decorators (`@Get()`), Next.js route handlers (`export async function DELETE`) and route paths held in a variable or array. hallint does not stay quiet about these. It prints a **Not checked** list at the end of the scan, and the library returns the same list as `result.notes`. Notes never change the exit code, and `// hallint-disable-next-line missing-auth-check` hides one.
+
+## Auth in Another File
+
+`missing-auth-check` follows routers across files. If `app.ts` mounts a router behind auth:
+
+```ts
+// app.ts
+import usersRouter from './routes/users'
+app.use('/api', authenticate, usersRouter)
+
+// routes/users.ts
+router.get('/users', listUsers)   // not flagged
+```
+
+then the routes in `routes/users.ts` are not flagged. It understands `import`, `require()` and relative paths, auth added earlier with `app.use(authenticate)`, and routers mounted inside other routers.
+
+A router counts as protected only when **every** mount hallint can see has auth. It is still flagged when:
+
+- it is mounted without auth anywhere, even once
+- it is never mounted in the files being scanned (scan the whole source folder, not just `routes/`)
+- the import is a package or a path alias such as `@/routes/users`
+
+Mounts in `*.test.*`, `*.spec.*` and `__tests__` files are ignored.
+
 ## LLM Layer
 
 Add plain-English explanations to every finding — opt-in, never required, never affects exit codes.

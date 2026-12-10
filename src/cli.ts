@@ -4,7 +4,7 @@ import { existsSync } from 'fs'
 import { resolve } from 'path'
 import { createJiti } from 'jiti'
 import { scan } from './index'
-import type { ScanConfig, Finding, Severity, LLMConfig } from './index'
+import type { ScanConfig, Finding, Severity, LLMConfig, ScanNote } from './index'
 
 const require = createRequire(__filename)
 const args = process.argv.slice(2)
@@ -113,6 +113,15 @@ function fmt(f: Finding): string {
   return lines.join("\n")
 }
 
+// Routes hallint does not understand yet. Never changes the exit code.
+function printNotes(notes: ScanNote[]) {
+  if (!notes.length) return
+  console.log(`${c.bold}Not checked:${c.reset} hallint found routes it does not understand yet, so it cannot say if they are protected:`)
+  for (const n of notes.slice(0, 10)) console.log(`  ${n.filePath}:${n.line} ${c.dim}${n.message}${c.reset}`)
+  if (notes.length > 10) console.log(`  ${c.dim}...and ${notes.length - 10} more${c.reset}`)
+  console.log()
+}
+
 async function main() {
   console.log(`\n${c.bold}hallint${c.reset} scanning ${files.join(", ")}...\n`)
   try {
@@ -122,6 +131,7 @@ async function main() {
       console.error("Warning: no explanations returned — check the API key, model and connection.")
     if (!result.findings.length) {
       console.log(`${c.green}✓ No issues found${c.reset} in ${result.scannedFiles.length} file(s) (${result.durationMs}ms)\n`)
+      printNotes(result.notes)
       process.exit(0)
     }
     const byFile = new Map<string, Finding[]>()
@@ -135,6 +145,8 @@ async function main() {
     if (medium)   console.log(`  ${c.yellow}${medium} medium${c.reset}`)
     if (low)      console.log(`  ${c.blue}${low} low${c.reset}`)
     if (info)     console.log(`  ${c.dim}${info} info${c.reset}`)
+    console.log()
+    printNotes(result.notes)
     process.exit(critical > 0 || high > 0 ? 1 : 0)
   } catch (err) { console.error(`${c.red}Error:${c.reset}`, err); process.exit(2) }
 }

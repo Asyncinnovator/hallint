@@ -13,7 +13,13 @@ export interface Rule {
   pattern?: RegExp
   fix?: string
   docs?: string
-  match?: (source: string, filePath: string, config?: ScanConfig) => RuleMatch[]
+  match?: (source: string, filePath: string, config?: ScanConfig, project?: ProjectContext) => RuleMatch[]
+}
+
+/** What a scan learned about the whole project, for rules that need more than one file. */
+export interface ProjectContext {
+  /** True when every mount of this router that the scan could see sits behind auth. */
+  isProtected(filePath: string, routerName: string): boolean
 }
 
 export interface RuleMatch {
@@ -57,6 +63,19 @@ export interface ScanConfig {
    * @example publicRoutes: ["/health", "/login", /^\/api\/docs/]
    */
   publicRoutes?: Array<string | RegExp>
+  /**
+   * Extra names that are routers or apps, for missing-auth-check. Use it when a router
+   * has a name hallint does not recognise, such as one imported from another file.
+   * @example routers: ["api", "server"]
+   */
+  routers?: string[]
+}
+
+/** Something hallint saw but cannot check yet, such as a route written in a form it does not understand. */
+export interface ScanNote {
+  filePath: string
+  line: number
+  message: string
 }
 
 export interface ScanResult {
@@ -64,4 +83,6 @@ export interface ScanResult {
   scannedFiles: string[]
   durationMs: number
   summary: Record<Severity, number>
+  /** Routes hallint could not check. Notes never change the exit code. */
+  notes: ScanNote[]
 }

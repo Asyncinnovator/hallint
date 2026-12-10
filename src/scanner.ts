@@ -1,6 +1,8 @@
 import { readFileSync } from "fs"
 import { extname, relative, sep } from "path"
-import type { Rule, Finding, ScanConfig, ScanResult, Language, Severity } from "./types"
+import type { Rule, Finding, ScanConfig, ScanResult, ScanNote, Language, Severity, ProjectContext } from "./types"
+import { buildProject } from "./project"
+import { uncheckedRoutes } from "./unchecked"
 import { recommendedRules, allRules } from "./rules/index"
 
 const SEVERITY_ORDER: Severity[] = ["critical", "high", "medium", "low", "info"]
@@ -131,7 +133,7 @@ function isSuppressed(
 
 // ─── Scanner ──────────────────────────────────────────────────────────────────
 
-function scanFile(filePath: string, source: string, rules: Rule[], config: ScanConfig): Finding[] {
+function scanFile(filePath: string, source: string, rules: Rule[], config: ScanConfig, project?: ProjectContext): Finding[] {
   const lang = extToLanguage(filePath)
   if (!lang) return []
   const findings: Finding[] = []
@@ -153,7 +155,7 @@ function scanFile(filePath: string, source: string, rules: Rule[], config: ScanC
       })
     }
     if (rule.match) {
-      for (const m of rule.match(source, filePath, config)) {
+      for (const m of rule.match(source, filePath, config, project)) {
         if (isSuppressed(m.line, rule.id, suppressedLines, blockSuppressed)) continue
         findings.push({
           ruleId: rule.id, severity: rule.severity, message: rule.message,
@@ -165,6 +167,16 @@ function scanFile(filePath: string, source: string, rules: Rule[], config: ScanC
   return findings
 }
 
+// Routes hallint does not understand yet. `hallint-disable missing-auth-check` hides them too.
+function routeNotes(filePath: string, source: string, config: ScanConfig): ScanNote[] {
+  const lang = extToLanguage(filePath)
+  if (lang !== "js" && lang !== "ts") return []
+  const { suppressedLines, blockSuppressed } = buildSuppressionIndex(source.split("\n"))
+  return uncheckedRoutes(filePath, source, config.routers)
+    .filter(n => !isSuppressed(n.line, "missing-auth-check", suppressedLines, blockSuppressed))
+    .map(n => ({ filePath, ...n }))
+}
+
 // replace the existing scan() function with this:
 export async function scan(config: ScanConfig): Promise<ScanResult> {
   const start = Date.now()
@@ -172,10 +184,17 @@ export async function scan(config: ScanConfig): Promise<ScanResult> {
   const minSeverity = config.minSeverity ?? "info"
   const filePaths = await resolveFiles(config.files, config.ignore)
   const allFindings: Finding[] = []
+  const notes: ScanNote[] = []
+  const checksRoutes = rules.some(r => r.id === "missing-auth-check")
+  const sources = new Map<string, string>()
   for (const filePath of filePaths) {
-    let source: string
-    try { source = readFileSync(filePath, "utf8") } catch { continue }
-    allFindings.push(...scanFile(filePath, source, rules, config).filter(f => meetsMinSeverity(f, minSeverity)))
+    try { sources.set(filePath, readFileSync(filePath, "utf8")) } catch { /* unreadable files are skipped */ }
+  }
+  // Rules that follow routers across files need to see every file first
+  const project = checksRoutes ? buildProject(sources, config.routers) : undefined
+  for (const [filePath, source] of sources) {
+    allFindings.push(...scanFile(filePath, source, rules, config, project).filter(f => meetsMinSeverity(f, minSeverity)))
+    if (checksRoutes) notes.push(...routeNotes(filePath, source, config))
   }
 
   // LLM enrichment — opt-in, never throws, never affects exit code
@@ -195,7 +214,7 @@ export async function scan(config: ScanConfig): Promise<ScanResult> {
 
   const summary = emptyCount()
   for (const f of allFindings) summary[f.severity]++
-  return { findings: allFindings, scannedFiles: filePaths, durationMs: Date.now() - start, summary }
+  return { findings: allFindings, scannedFiles: filePaths, durationMs: Date.now() - start, summary, notes }
 }
 
 export function scanSource(source: string, filePath: string, config: Omit<ScanConfig, "files"> = {}): Finding[] {

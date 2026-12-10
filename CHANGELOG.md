@@ -8,6 +8,33 @@ Entries for v0.2.0 and earlier were published as two packages (`@asyncinnovator/
 
 ---
 
+## [0.4.0] — 2026-12-10
+
+`@asyncinnovator/hallint v0.4.0`
+
+### New Features
+
+- **Cross-file auth checking.** `missing-auth-check` follows routers across files. A router mounted behind auth in another file (`app.use('/api', authenticate, usersRouter)`) is no longer flagged, as long as every mount hallint can see has auth. It understands `import`, `require()`, relative paths, auth added earlier with `app.use(authenticate)`, and routers mounted inside other routers. Scan the whole source folder so mounts are visible. Mounts in test files are ignored. (#3)
+- **`routers` option.** Lists extra router or app names in `hallint.config.ts`, for routers hallint cannot recognise, such as `routers: ['api', 'server']`.
+- **"Not checked" list.** hallint now lists routes it cannot check yet instead of staying silent: NestJS `@Get()` decorators, Next.js route handlers, routes on unknown router names, and route paths held in a variable or array. The list is also returned as `result.notes`. It never changes the exit code, and `// hallint-disable-next-line missing-auth-check` hides a note.
+
+### Improvements
+
+- **missing-auth-check** now also checks `.route()` chains, routers named like `userRouter`, variables created with `express()`, `Router()`, `Fastify()` or `new Hono()`, and `app.all()` handlers. Catch-all `*` routes and middleware that takes `next` are skipped.
+- Fastify `addHook('onRequest', authenticate)` counts as auth, and Hono-style `/api/*` paths are understood.
+
+### Breaking Changes
+
+None. **Some scans will report more issues**, because more route forms are now checked, so CI may fail on code that was clean before.
+
+### Known Limitations
+
+- Path aliases from `tsconfig.json`, such as `@/routes/users`, are not followed, so those routers are still flagged.
+- Routers returned by factory functions, such as `createRouter(db)`, are not followed across files.
+- Route paths held in a variable or array, NestJS decorators and Next.js route handlers are listed as not checked.
+
+---
+
 ## [0.3.2] — 2026-12-08
 
 `@asyncinnovator/hallint v0.3.2`
